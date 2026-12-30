@@ -15,7 +15,7 @@ Critical information is lost twice in a clinic visit: on its way to the doctor, 
 **Before the doctor: Noor takes the history**
 - Noor, an animated AI assistant, asks questions in Urdu or English. Patients can speak, type or tap.
 - Patients check every answer before it is sent, and can ask for a person instead.
-- Danger signs, such as blood in phlegm or breathlessness at rest, tell the patient to call a nurse at once.
+- Clear danger signs, such as blood in phlegm or breathlessness at rest, make Noor stop and tell the patient to call a nurse at once.
 
 **For the doctor: an organised summary**
 - Shows what to look at first, what is still missing, and what differs from the clinic file.
@@ -42,10 +42,20 @@ The public demo runs **without** an AI connection. It uses fixed questions, keyw
 When an AI model is connected, it can also:
 - understand a patient's story told in their own words
 - ask up to two follow-up questions
+- look for unusual danger signs in everything the patient has said
 - compare the patient's own explanation with the doctor's plan
 - draft the history for the doctor to edit and approve
 
-Danger signs are always caught by fixed rules, not by AI. If the AI fails, the app carries on without it.
+### Two checks for danger signs
+
+Danger signs often do not present in the usual way, so the app uses two checks:
+
+- **Fixed rules** look for clear signs. They run in every version, with or without AI.
+- **The AI** weighs the whole story, with the patient's age and the conditions on file, for less obvious signs such as new confusion.
+
+The AI can raise an alert but never cancel one. If it is unsure, it leaves a note for staff without alarming the patient. It never names a diagnosis. If the AI fails, the fixed rules still run and the staff screen says that the AI check did not finish.
+
+The AI check has only been tested with simulated replies so far. No system catches every danger sign, so staff should not rely on it alone.
 
 ## Safety and privacy
 

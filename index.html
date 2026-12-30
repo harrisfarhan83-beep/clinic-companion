@@ -99,7 +99,7 @@ window.CC_URDU={"میں نور ہوں، ایک اے آئی اسسٹنٹ۔": "SUQ
       follow-up questions, checks a plan explained in the patient's own words,
       and drafts the history. The patient confirms, and the doctor approves.
    Without AI the app falls back to fixed questions and keyword matching.
-   Nothing here diagnoses. Danger signs are always caught by fixed rules.
+   Nothing here diagnoses. Fixed rules always catch the clear danger signs; in AI mode the AI also looks for unusual ones.
    Urdu wording and all clinical content must be checked by a doctor.
    ===================================================================== */
 window.CCAddon = function (kit) {
@@ -445,6 +445,13 @@ window.CCAddon = function (kit) {
       const a = await askAI(RULES + "A patient has finished a fixed history. Write at most two short follow-up questions that would make THIS patient's history clearer for the doctor, based only on what they said. Each must ask about one thing, at a primary-school reading level. Do not repeat a question already asked. Do not name possible diseases, hint at causes, alarm the patient or mention treatment. If nothing useful is left to ask, return an empty list.\nReturn {\"questions\":[{\"en\":\"English question\",\"ur\":\"the same question in simple Urdu script\"}]}\n\nAlready asked: " + QUESTIONS.map((q) => q.q.en).join(" | ") + "\n\nHistory so far:\n" + said(facts));
       return a && Array.isArray(a.questions) ? a.questions.map((x) => ({ en: words(x && x.en, 220), ur: words(x && x.ur, 260), answer: null })).filter((x) => x.en && /[\u0600-\u06ff]/.test(x.ur)).slice(0, 2) : null;
     },
+    /* Second safety net: danger signs often do not present in the usual way. The AI reads everything the patient said and may
+       raise a concern. It can never lower or cancel one, and the fixed rules above run with or without it. */
+    async watch(text) {
+      const a = await askAI(RULES + "Task: safety watch for clinic staff. Look for anything that could mean this patient should be seen by a nurse sooner than their turn. Danger signs often do not present in the usual way, above all in older people, in people with diabetes, in pregnancy, and when someone plays a symptom down. Weigh the whole picture: vague words, unusual sensations (for example jaw, arm or upper belly discomfort, sweating, new confusion or sleepiness, passing little urine, being unable to finish a sentence, a sudden or fast change), and answers that seem mild alone but are worrying together. An exact match to these examples is not needed. Use only what the patient said.\nlevel: now = a nurse should see them straight away. check = a nurse should look at this early, or you are unsure. none = nothing beyond a routine visit.\nReturn {\"level\":\"now|check|none\",\"words\":[\"up to 3 short exact quotes or answers that worried you\"],\"why\":\"one plain English sentence telling staff what to check, with no diagnosis\"}\n\n" + said(text));
+      if (!a || !["now", "check", "none"].includes(a.level)) return null;
+      return { level: a.level, why: words(a.why, 260), words: (Array.isArray(a.words) ? a.words : []).map((x) => words(x, 160)).filter(Boolean).slice(0, 3) };
+    },
     async teach(text) {
       const a = await askAI(RULES + "A patient was asked to repeat their treatment plan in their own words. Compare it with the doctor's plan and mark each point.\nright = the patient clearly said it correctly. wrong = the patient said something that contradicts the plan. missing = not mentioned, vague or unclear. When in doubt, use missing.\nproblem: a chest infection\nwhen: the antibiotic is taken twice a day, morning and evening\nstop: finish all 7 days, even if feeling better\nnext: the next visit is on 22 September\ndanger: come back or call if breathing gets worse or a fever starts\nReturn {\"problem\":\"right|wrong|missing\",\"when\":\"...\",\"stop\":\"...\",\"next\":\"...\",\"danger\":\"...\"}\n\n" + said(text));
       if (!a) return null;
@@ -456,6 +463,9 @@ window.CCAddon = function (kit) {
       return a && words(a.draft, 3000) ? { text: words(a.draft, 3000), check: (Array.isArray(a.check) ? a.check : []).map((x) => words(x, 200)).filter(Boolean).slice(0, 4), approved: false } : null;
     },
   };
+  const RANK = { none: 0, check: 1, now: 2 };
+  const raise = (old, w) => (!w ? old || null : !old || RANK[w.level] >= RANK[old.level] ? w : old);   /* a concern can go up, never down */
+  const AGE = "Age: 54 years. ";
   /* The facts, as plain text for the AI and nothing else about the patient */
   function factsOf(H) {
     const r = report(H);
@@ -627,13 +637,13 @@ window.CCAddon = function (kit) {
       const u = urgentWords(text);
       if (u) return halt(text, { phase: "ask", at: QUESTIONS[0].id }, !!u.selfHarm);
       const me = ++job.current; setBusy(true);
-      const got = await ai.story(text);
+      const [got, w] = await Promise.all([ai.story(text), ai.watch(AGE + text)]);
       if (me !== job.current) return;
       setBusy(false);
       const answers = Object.assign({}, H.answers, got ? got.answers : {});
       QUESTIONS.forEach((x) => { if (x.when && !x.when(answers)) delete answers[x.id]; });
-      const next = { story: { text, english: got ? got.english : "" }, fromStory: got ? Object.keys(got.answers) : [], answers, sent: false, reviewed: false, draft: null };
-      const urgent = active(answers).some((x) => (answers[x.id] || []).some((i) => x.opts.find((y) => y.id === i).stop));
+      const next = { story: { text, english: got ? got.english : "" }, fromStory: got ? Object.keys(got.answers) : [], answers, sent: false, reviewed: false, draft: null, watch: raise(H.watch, w) };
+      const urgent = (w && w.level === "now") || active(answers).some((x) => (answers[x.id] || []).some((i) => x.opts.find((y) => y.id === i).stop));
       set(Object.assign(next, urgent ? { phase: "stop", after: advance(answers), from: null, alerted: true } : advance(answers)));
     };
     const fq = (H.follow || [])[H.fi || 0];
@@ -647,6 +657,17 @@ window.CCAddon = function (kit) {
       if (H.phase !== "follow" || H.follow) return;
       const me = ++job.current; setBusy(true);
       ai.follow(factsOf(H)).then((l) => { if (me !== job.current) return; setBusy(false); set((x) => (x.phase === "follow" ? (l && l.length ? { follow: l, fi: 0 } : { follow: [], phase: "review" }) : {})); });
+    }, [H.phase]);
+    useEffect(() => {                                   /* the AI reads the whole history once more, each time the answers change */
+      if (H.phase !== "review" || !aiOn()) return;
+      const facts = factsOf(H);
+      if (H.watched === facts) return;
+      set({ watched: facts });
+      ai.watch(AGE + facts).then((w) => set((x) => {
+        if (!w) return { watched: null };
+        const first = w.level === "now" && !(x.watch && x.watch.level === "now");
+        return Object.assign({ watch: raise(x.watch, w) }, first ? { alerted: true } : {}, first && x.phase === "review" ? { phase: "stop", after: { phase: "review", editing: false }, from: null, words: null, helpline: false } : {});
+      }));
     }, [H.phase]);
     useEffect(() => () => { job.current++; }, []);
     const line = H.phase === "intro" ? t("ai") + " " + t("intro") : H.phase === "ask" ? q.q[lang] : H.phase === "story" ? t("storyQ") : H.phase === "follow" ? (fq ? fq[lang] : "") : H.phase === "stop" ? t("stopT") + ". " + t("stopB") : H.phase === "review" ? t("review") + " " + t("reviewSub") : t("thanks");
@@ -842,6 +863,8 @@ window.CCAddon = function (kit) {
         h(Card, { style: { background: d.ink } }, h("p", { style: { color: "#fff", fontSize: 14, lineHeight: 1.5, fontFamily: font } }, "Ayesha Siddiqui · 54 · MFC-2026-04817"), h("p", { style: { color: "#CFCADF", fontSize: 12.5, marginTop: 4, lineHeight: 1.5, fontFamily: font } }, "Staff screen, shown here for the demo. In a real clinic it would be on a separate staff login.")),
         box("URGENT: patient wrote in the chat", (queries || []).filter((x) => x.urgent && x.status !== "answered").map((x) => "\u201c" + x.question + "\u201d"), "#FBE3E4", { borderLeft: "6px solid " + d.alarm }),
         box("URGENT: patient said to the assistant", H.words ? ["\u201c" + H.words + "\u201d"] : [], "#FBE3E4", { borderLeft: "6px solid " + d.alarm }),
+        H.watch && H.watch.level !== "none" ? box(H.watch.level === "now" ? "URGENT: the AI noticed a possible danger sign" : "AI safety note: please check early", [H.watch.why].concat(H.watch.words.map((x) => "She said: \u201c" + x + "\u201d"), "Raised by AI from everything she said. It can be wrong, so please check the patient.").filter(Boolean), H.watch.level === "now" ? "#FBE3E4" : d.butter, H.watch.level === "now" ? { borderLeft: "6px solid " + d.alarm } : null) : null,
+        smart && H.sent && !H.watch ? box("AI safety check not finished", ["The fixed danger-sign checks still ran."], d.card) : null,
         state.person ? box("Patient asked to talk to a person", ["Please take this history face to face."], d.butter) : null,
         !H.sent && active(H.answers).some((q) => (H.answers[q.id] || []).some((i) => q.opts.find((x) => x.id === i).stop)) ? box("URGENT: see this patient now", active(H.answers).flatMap((q) => (H.answers[q.id] || []).map((i) => q.opts.find((x) => x.id === i)).filter((x) => x.stop).map((x) => q.label + ": " + x.doc)).concat("History not finished yet"), "#FBE3E4", { borderLeft: "6px solid " + d.alarm }) : null,
         K.phase === "done" || Object.keys(K.results).length ? h(Card, { style: need.length ? { borderLeft: "6px solid " + d.alarm } : { borderLeft: "6px solid #1B5E3F" } },
@@ -927,7 +950,7 @@ window.CCAddon = function (kit) {
   return {
     css: CSS, quick, useAI, hosted: () => !!AI.sample, setKey: (k) => { AI.key = (k || "").trim(); aiTell(); },
     chat: (system, msgs) => askAI(msgs, system),
-    initial: () => ({ lang: "en", person: false, rem: {}, hist: { phase: "intro", at: null, answers: {}, quotes: {}, sent: false, alerted: false, editing: false, after: null, from: null, words: null, helpline: false, reviewed: false, story: null, fromStory: [], notes: {}, follow: null, fi: 0, draft: null }, check: { phase: "plan", at: 0, tries: 0, results: {}, resolved: {}, time: null, teach: null } }),
+    initial: () => ({ lang: "en", person: false, rem: {}, hist: { phase: "intro", at: null, answers: {}, quotes: {}, sent: false, alerted: false, editing: false, after: null, from: null, words: null, helpline: false, reviewed: false, story: null, fromStory: [], notes: {}, follow: null, fi: 0, draft: null, watch: null, watched: null }, check: { phase: "plan", at: 0, tries: 0, results: {}, resolved: {}, time: null, teach: null } }),
     tel,
     routes: { history: History, check: Check, team: Team }, TodayCard,
     _test: { UI, PLAN, AI, ai,  match, QUESTIONS, CHECKS, report, SAMPLE },
